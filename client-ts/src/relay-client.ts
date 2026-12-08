@@ -98,10 +98,13 @@ export type RelayClientOptions = {
   storageKey?: string;
   /** Defaults to a localStorage-backed store. */
   store?: RelayStore;
+  /** Maximum time in ms to wait for the WebSocket handshake and initial `ready` frame. Defaults to 10_000. */
+  connectTimeoutMs?: number;
 };
 
 const MIN_RECONNECT_DELAY = 1_000;
 const MAX_RECONNECT_DELAY = 30_000;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
 export const isRelayId = (value: string): boolean =>
   typeof value === 'string' && value.trim().length > 0 && new TextEncoder().encode(value).length <= 256;
@@ -227,6 +230,9 @@ export class RelayClient {
   #relayReady = false;
   #manualClose = false;
   #preemptedSeen = false;
+  #pendingError?: string;
+  #connectTimeoutMs: number;
+  #connectTimer?: ReturnType<typeof setTimeout>;
   #reconnectDelay = MIN_RECONNECT_DELAY;
   #reconnectTimer?: ReturnType<typeof setTimeout>;
   #receiveChain = Promise.resolve();
@@ -257,6 +263,7 @@ export class RelayClient {
     onPeerDisconnected,
     storageKey,
     store,
+    connectTimeoutMs,
   }: RelayClientOptions) {
     if (!isRelayId(relayId)) throw new Error('Relay ID must be a non-empty string of 1-256 bytes');
     if (!store && typeof localStorage === 'undefined') {
@@ -276,6 +283,7 @@ export class RelayClient {
     this.#onMessageRejected = onMessageRejected;
     this.#onPeerConnected = onPeerConnected;
     this.#onPeerDisconnected = onPeerDisconnected;
+    this.#connectTimeoutMs = connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   }
 
   /**
@@ -293,40 +301,81 @@ export class RelayClient {
     if (this.#socket && this.#socket.readyState <= WebSocket.OPEN) return;
     this.#manualClose = false;
     this.#preemptedSeen = false;
+    this.#pendingError = undefined;
     clearTimeout(this.#reconnectTimer);
+    clearTimeout(this.#connectTimer);
     this.#emitState('connecting');
 
-    if (!this.#deviceId) {
-      if (this.#store.deviceId) {
-        this.#deviceId = await this.#withStore((store) => store.deviceId?.());
-      }
+    try {
       if (!this.#deviceId) {
-        this.#deviceId = crypto.randomUUID();
+        if (this.#store.deviceId) {
+          this.#deviceId = await this.#withStore((store) => store.deviceId?.());
+        }
+        if (!this.#deviceId) {
+          this.#deviceId = crypto.randomUUID();
+        }
       }
-    }
+      if (this.#manualClose) return;
 
-    const url = new URL(this.#relayUrl);
-    url.searchParams.set('id', this.relayId);
-    url.searchParams.set('endpoint', this.#endpoint);
-    url.searchParams.set('device_id', this.#deviceId);
-    if (this.#ackHead) {
-      url.searchParams.set('ack_head', 'true');
+      const url = new URL(this.#relayUrl);
+      url.searchParams.set('id', this.relayId);
+      url.searchParams.set('endpoint', this.#endpoint);
+      url.searchParams.set('device_id', this.#deviceId);
+      if (this.#ackHead) {
+        url.searchParams.set('ack_head', 'true');
+      }
+      if (this.#onPeerConnected || this.#onPeerDisconnected) {
+        url.searchParams.set('presence', 'true');
+      }
+      const socket = new WebSocket(url);
+      socket.binaryType = 'arraybuffer';
+      this.#socket = socket;
+      socket.addEventListener('open', this.#handleOpen);
+      socket.addEventListener('message', this.#handleMessage);
+      socket.addEventListener('close', this.#handleClose);
+
+      if (this.#connectTimeoutMs > 0 && Number.isFinite(this.#connectTimeoutMs)) {
+        this.#connectTimer = setTimeout(() => {
+          if (this.#socket !== socket || this.#relayReady) return;
+          this.#detachSocket()?.close();
+          this.#relayReady = false;
+          this.#sent.clear();
+          this.#dropPeers();
+          this.#onDisconnect?.(new Error('Relay connection timed out'));
+          this.#scheduleReconnect('Relay connection timed out');
+        }, this.#connectTimeoutMs);
+      }
+    } catch (error) {
+      if (this.#manualClose) return;
+      this.#scheduleReconnect(error instanceof Error ? error.message : String(error));
     }
-    if (this.#onPeerConnected || this.#onPeerDisconnected) {
-      url.searchParams.set('presence', 'true');
+  };
+
+  /**
+   * Immediately retries connecting without waiting for the backoff timer.
+   * When `force` is true, tears down any existing socket without emitting `disconnected` first.
+   */
+  reconnect = async (force = false) => {
+    this.#reconnectDelay = MIN_RECONNECT_DELAY;
+    clearTimeout(this.#reconnectTimer);
+    if (force && this.#socket) {
+      clearTimeout(this.#connectTimer);
+      this.#detachSocket()?.close();
+      this.#relayReady = false;
+      this.#sent.clear();
+      this.#dropPeers();
     }
-    const socket = new WebSocket(url);
-    socket.binaryType = 'arraybuffer';
-    this.#socket = socket;
-    socket.addEventListener('open', this.#handleOpen);
-    socket.addEventListener('message', this.#handleMessage);
-    socket.addEventListener('close', this.#handleClose);
+    await this.connect();
   };
 
   close = () => {
     this.#manualClose = true;
+    this.#pendingError = undefined;
+    clearTimeout(this.#connectTimer);
     clearTimeout(this.#reconnectTimer);
     this.#detachSocket()?.close();
+    this.#relayReady = false;
+    this.#sent.clear();
     this.#dropPeers();
     this.#emitState('disconnected');
     this.#onDisconnect?.(new Error('Relay connection closed'));
@@ -391,7 +440,6 @@ export class RelayClient {
   };
 
   #handleOpen = () => {
-    this.#ackHead = false;
     this.#relayReady = false;
     this.#sent.clear();
   };
@@ -410,11 +458,14 @@ export class RelayClient {
   };
 
   #handleClose = () => {
+    const pendingError = this.#pendingError;
+    this.#pendingError = undefined;
+    clearTimeout(this.#connectTimer);
     this.#detachSocket();
     this.#relayReady = false;
     this.#sent.clear();
     this.#dropPeers();
-    this.#onDisconnect?.(new Error('Relay connection interrupted'));
+    this.#onDisconnect?.(new Error(pendingError ?? 'Relay connection interrupted'));
     if (this.#manualClose) {
       this.#emitState('disconnected');
       return;
@@ -423,7 +474,13 @@ export class RelayClient {
       this.#emitState('preempted', 'Connection preempted by a new session on the same device');
       return;
     }
-    this.#emitState('reconnecting');
+    this.#scheduleReconnect(pendingError);
+  };
+
+  #scheduleReconnect = (error?: string) => {
+    clearTimeout(this.#connectTimer);
+    clearTimeout(this.#reconnectTimer);
+    this.#emitState('reconnecting', error);
     const delay = this.#reconnectDelay;
     this.#reconnectDelay = Math.min(this.#reconnectDelay * 2, MAX_RECONNECT_DELAY);
     this.#reconnectTimer = setTimeout(this.connect, delay);
@@ -435,6 +492,8 @@ export class RelayClient {
         if (frame.endpoint !== this.#endpoint) {
           throw new Error(`Relay returned invalid endpoint: ${frame.endpoint}`);
         }
+        clearTimeout(this.#connectTimer);
+        this.#ackHead = false;
         this.#relayReady = true;
         this.#reconnectDelay = MIN_RECONNECT_DELAY;
         // Before `connected`, so a state listener already knows which peers are online.
@@ -481,7 +540,8 @@ export class RelayClient {
         return;
       // Reported again on a replacement, since the peer's session may have restarted.
       case 'peer_connected':
-        (this.#peers ??= new Set()).add(frame.device_id);
+        if (!this.#peers) this.#peers = new Set();
+        this.#peers.add(frame.device_id);
         this.#onPeerConnected?.(frame.device_id);
         return;
       case 'peer_disconnected':
@@ -518,7 +578,7 @@ export class RelayClient {
   };
 
   #fail = (error: Error) => {
-    this.#emitState('reconnecting', error.message);
+    this.#pendingError = error.message;
     this.#socket?.close();
   };
 

@@ -35,6 +35,8 @@ use transport::{Inbound, TransportSender};
 pub const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 /// Ceiling for the exponential reconnection backoff.
 pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
+/// Default maximum time to wait for the WebSocket handshake and initial `ready` frame.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One outbound message awaiting `stored` from the relay.
 #[derive(Clone, Debug, PartialEq)]
@@ -78,10 +80,14 @@ pub trait ClientHandler: Send + Sync + 'static {
 pub struct Client<S, H> {
     url: Arc<String>,
     ack_head: Arc<std::sync::atomic::AtomicBool>,
+    connect_timeout: Duration,
     store: Arc<S>,
     handler: Arc<H>,
     notify_send: Arc<tokio::sync::Notify>,
     shutdown: Arc<tokio::sync::Notify>,
+    reconnect_wake: Arc<tokio::sync::Notify>,
+    force_reconnect: Arc<tokio::sync::Notify>,
+    reconnect_requested: Arc<std::sync::atomic::AtomicBool>,
     is_closed: Arc<std::sync::atomic::AtomicBool>,
     /// Set while a connection is ready, for ephemeral sends.
     live: Arc<std::sync::Mutex<Option<TransportSender>>>,
@@ -92,10 +98,14 @@ impl<S, H> Clone for Client<S, H> {
         Self {
             url: self.url.clone(),
             ack_head: self.ack_head.clone(),
+            connect_timeout: self.connect_timeout,
             store: self.store.clone(),
             handler: self.handler.clone(),
             notify_send: self.notify_send.clone(),
             shutdown: self.shutdown.clone(),
+            reconnect_wake: self.reconnect_wake.clone(),
+            force_reconnect: self.force_reconnect.clone(),
+            reconnect_requested: self.reconnect_requested.clone(),
             is_closed: self.is_closed.clone(),
             live: self.live.clone(),
         }
@@ -124,13 +134,24 @@ where
         Self {
             url: Arc::new(url),
             ack_head: Arc::new(std::sync::atomic::AtomicBool::new(ack_head)),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             store,
             handler,
             notify_send: Arc::new(tokio::sync::Notify::new()),
             shutdown: Arc::new(tokio::sync::Notify::new()),
+            reconnect_wake: Arc::new(tokio::sync::Notify::new()),
+            force_reconnect: Arc::new(tokio::sync::Notify::new()),
+            reconnect_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: Arc::default(),
         }
+    }
+
+    /// Sets the maximum time to wait for the WebSocket handshake and initial
+    /// `ready` frame before timing out and reconnecting.
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
     }
 
     /// Subscribes to presence of the opposite endpoint's devices, reported
@@ -139,6 +160,20 @@ where
     pub fn with_presence(mut self) -> Self {
         self.url = Arc::new(transport::append_query(&self.url, "presence=true"));
         self
+    }
+
+    /// Immediately retries connecting without waiting for the backoff timer.
+    /// When `force` is true, tears down any active connection and reconnects right away.
+    pub fn reconnect(&self, force: bool) {
+        if self.is_closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.reconnect_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reconnect_wake.notify_waiters();
+        if force {
+            self.force_reconnect.notify_waiters();
+        }
     }
 
     /// Signals the client to stop running and disconnect cleanly.
@@ -243,25 +278,36 @@ where
             if self.is_closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(());
             }
+            self.reconnect_requested
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+
+            enum LoopOutcome {
+                Shutdown,
+                Forced,
+                Ended(anyhow::Result<()>),
+            }
 
             let mut was_connected = false;
             let mut peers = std::collections::HashSet::new();
-            let closed = tokio::select! {
-                _ = self.shutdown.notified() => None,
-                result = async {
-                    let result = self.run_connection(&mut was_connected, &mut peers).await;
-                    *self.live.lock().expect("live sender lock poisoned") = None;
-                    result
-                } => Some(result),
+            let outcome = tokio::select! {
+                _ = self.shutdown.notified() => LoopOutcome::Shutdown,
+                _ = self.force_reconnect.notified() => LoopOutcome::Forced,
+                result = self.run_connection(&mut was_connected, &mut peers) => LoopOutcome::Ended(result),
             };
+            *self.live.lock().expect("live sender lock poisoned") = None;
             // Peer state is unknown once this connection ends.
             for device_id in peers {
                 self.handler.on_peer_disconnected(&device_id);
             }
-            match closed {
-                None => return Ok(()),
-                Some(Ok(())) => self.handler.on_disconnected(None),
-                Some(Err(error)) => {
+            let mut forced = false;
+            match outcome {
+                LoopOutcome::Shutdown => return Ok(()),
+                LoopOutcome::Forced => {
+                    forced = true;
+                    self.handler.on_disconnected(None);
+                }
+                LoopOutcome::Ended(Ok(())) => self.handler.on_disconnected(None),
+                LoopOutcome::Ended(Err(error)) => {
                     let err_str = error.to_string();
                     if err_str.contains("connection_replaced") {
                         self.handler.on_preempted();
@@ -276,6 +322,15 @@ where
                 return Ok(());
             }
 
+            if forced
+                || self
+                    .reconnect_requested
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                delay = MIN_RECONNECT_DELAY;
+                continue;
+            }
+
             delay = if was_connected {
                 MIN_RECONNECT_DELAY
             } else {
@@ -285,6 +340,11 @@ where
             tokio::select! {
                 _ = self.shutdown.notified() => {
                     return Ok(());
+                }
+                _ = self.reconnect_wake.notified() => {
+                    self.reconnect_requested
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    delay = MIN_RECONNECT_DELAY;
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
@@ -302,16 +362,28 @@ where
         } else {
             self.url.as_str().to_string()
         };
-        let mut transport = transport::connect(&connect_url).await?;
-        self.ack_head.store(false, std::sync::atomic::Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + self.connect_timeout;
+        let mut transport = tokio::time::timeout_at(deadline, transport::connect(&connect_url))
+            .await
+            .map_err(|_| anyhow::anyhow!("relay connection timed out"))??;
 
         let mut sent = std::collections::HashSet::new();
         let mut ready = false;
 
         loop {
+            let ready_timeout = async {
+                if ready {
+                    std::future::pending::<()>().await;
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            };
             tokio::select! {
                 _ = self.shutdown.notified() => {
                     return Ok(());
+                }
+                _ = ready_timeout => {
+                    anyhow::bail!("relay connection timed out");
                 }
                 _ = self.notify_send.notified() => {
                     if ready {
@@ -332,6 +404,7 @@ where
                     match frame {
                         relay_frame::ServerFrame::Ready { peers: snapshot, .. } => {
                             ready = true;
+                            self.ack_head.store(false, std::sync::atomic::Ordering::Relaxed);
                             *self.live.lock().expect("live sender lock poisoned") =
                                 Some(transport.sender());
                             // Before `on_connected`, so the handler already knows
@@ -664,6 +737,177 @@ mod tests {
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0].message_id, msg_id);
         assert_eq!(outbox[0].target_device_id, Some("phone_x".to_string()));
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_when_ready_missing_and_preserves_ack_head() {
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_hdr_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_urls_server = seen_urls.clone();
+
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let urls = seen_urls_server.clone();
+                let mut ws = accept_hdr_async(
+                    stream,
+                    move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                        urls.lock().unwrap().push(req.uri().to_string());
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                if attempt == 0 {
+                    // Stall without sending `ready` so the client hits connect_timeout.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(ws);
+                    });
+                } else {
+                    let ready = serde_json::to_string(&ServerFrame::Ready {
+                        endpoint: Endpoint::Two,
+                        peers: None,
+                    })
+                    .unwrap();
+                    ws.send(Message::Text(ready.into())).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+
+        let disconnects = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let connected = Arc::new(tokio::sync::Notify::new());
+        struct TrackHandler {
+            disconnects: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+            connected: Arc<tokio::sync::Notify>,
+        }
+        impl ClientHandler for TrackHandler {
+            fn on_payload(&self, _payload: Value) {}
+            fn on_connected(&self) {
+                self.connected.notify_one();
+            }
+            fn on_disconnected(&self, error: Option<String>) {
+                self.disconnects.lock().unwrap().push(error);
+            }
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let handler = Arc::new(TrackHandler {
+            disconnects: disconnects.clone(),
+            connected: connected.clone(),
+        });
+        let client = Client::new_with_ack_head(
+            format!("ws://{addr}/ws?id=test&endpoint=2&device_id=dev1"),
+            true,
+            store,
+            handler,
+        )
+        .with_connect_timeout(Duration::from_millis(80));
+
+        let c = client.clone();
+        let handle = tokio::spawn(async move { c.run().await });
+
+        // First attempt times out after 80ms; trigger reconnect(false) to skip backoff.
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        client.reconnect(false);
+
+        tokio::time::timeout(Duration::from_millis(500), connected.notified())
+            .await
+            .expect("second attempt should connect promptly after reconnect(false)");
+
+        client.close();
+        handle.await.unwrap().unwrap();
+        server.await.unwrap();
+
+        let errs = disconnects.lock().unwrap();
+        assert!(
+            errs.iter()
+                .any(|e| e.as_deref().is_some_and(|s| s.contains("timed out"))),
+            "expected timeout disconnect, got {errs:?}"
+        );
+        let urls = seen_urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].contains("ack_head=true"));
+        assert!(
+            urls[1].contains("ack_head=true"),
+            "ack_head must survive a timed-out handshake"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_force_replaces_active_connection_immediately() {
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                let ready = serde_json::to_string(&ServerFrame::Ready {
+                    endpoint: Endpoint::Two,
+                    peers: None,
+                })
+                .unwrap();
+                ws.send(Message::Text(ready.into())).await.unwrap();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = ws.close(None).await;
+                });
+            }
+        });
+
+        let connected_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connected = Arc::new(tokio::sync::Notify::new());
+        struct CountHandler {
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            connected: Arc<tokio::sync::Notify>,
+        }
+        impl ClientHandler for CountHandler {
+            fn on_payload(&self, _payload: Value) {}
+            fn on_connected(&self) {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.connected.notify_one();
+            }
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let handler = Arc::new(CountHandler {
+            count: connected_count.clone(),
+            connected: connected.clone(),
+        });
+        let client = Client::new(
+            format!("ws://{addr}/ws?id=test&endpoint=2&device_id=dev1"),
+            store,
+            handler,
+        );
+        let c = client.clone();
+        let handle = tokio::spawn(async move { c.run().await });
+
+        tokio::time::timeout(Duration::from_millis(500), connected.notified())
+            .await
+            .expect("first connect");
+        client.reconnect(true);
+        tokio::time::timeout(Duration::from_millis(500), connected.notified())
+            .await
+            .expect("forced reconnect should connect immediately without backoff");
+
+        client.close();
+        handle.await.unwrap().unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            connected_count.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
     }
 }
 
