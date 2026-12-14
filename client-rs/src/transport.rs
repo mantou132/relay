@@ -237,6 +237,9 @@ impl TransportSender {
 /// Interval for client pings. Keep well under the relay's idle timeout (90 s
 /// by default) so the relay never considers this connection half-open.
 pub const PING_INTERVAL: Duration = Duration::from_secs(25);
+/// Default inbound silence deadline (3 ping intervals). If neither a data frame
+/// nor a ping/pong arrives within this window, the socket is treated as half-open.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -264,7 +267,7 @@ pub fn append_query(url: &str, parameter: &str) -> String {
     format!("{url}{separator}{parameter}")
 }
 
-pub async fn connect(url: &str) -> Result<Transport> {
+pub async fn connect(url: &str, idle_timeout: Duration) -> Result<Transport> {
     let (socket, _) = connect_async(url)
         .await
         .with_context(|| format!("failed to connect to relay at {url}"))?;
@@ -296,6 +299,8 @@ pub async fn connect(url: &str) -> Result<Transport> {
         sender,
         stream,
         ping_task,
+        idle_timeout,
+        last_inbound: tokio::time::Instant::now(),
     })
 }
 
@@ -305,6 +310,8 @@ pub struct Transport {
     sender: TransportSender,
     stream: futures_util::stream::SplitStream<Socket>,
     ping_task: tokio::task::JoinHandle<()>,
+    idle_timeout: Duration,
+    last_inbound: tokio::time::Instant,
 }
 
 impl Transport {
@@ -317,12 +324,18 @@ impl Transport {
         self.sender.clone()
     }
 
-    /// Waits for the next server message. Returns `Ok(None)` on a clean close.
+    /// Waits for the next server message. Returns `Ok(None)` on a clean close,
+    /// or an error if the connection goes silent past `idle_timeout`.
     pub async fn next_frame(&mut self) -> Result<Option<Inbound>> {
         loop {
-            let Some(message) = self.stream.next().await else {
+            let deadline = self.last_inbound + self.idle_timeout;
+            let Some(message) = tokio::time::timeout_at(deadline, self.stream.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("relay connection went silent"))?
+            else {
                 return Ok(None);
             };
+            self.last_inbound = tokio::time::Instant::now();
             match message {
                 Ok(Message::Text(text)) => {
                     let frame = serde_json::from_str::<ServerFrame>(&text)

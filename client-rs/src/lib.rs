@@ -37,6 +37,8 @@ pub const MIN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 /// Default maximum time to wait for the WebSocket handshake and initial `ready` frame.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default inbound silence deadline before treating a live connection as half-open.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = transport::DEFAULT_IDLE_TIMEOUT;
 
 /// One outbound message awaiting `stored` from the relay.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +83,7 @@ pub struct Client<S, H> {
     url: Arc<String>,
     ack_head: Arc<std::sync::atomic::AtomicBool>,
     connect_timeout: Duration,
+    idle_timeout: Duration,
     store: Arc<S>,
     handler: Arc<H>,
     notify_send: Arc<tokio::sync::Notify>,
@@ -99,6 +102,7 @@ impl<S, H> Clone for Client<S, H> {
             url: self.url.clone(),
             ack_head: self.ack_head.clone(),
             connect_timeout: self.connect_timeout,
+            idle_timeout: self.idle_timeout,
             store: self.store.clone(),
             handler: self.handler.clone(),
             notify_send: self.notify_send.clone(),
@@ -135,6 +139,7 @@ where
             url: Arc::new(url),
             ack_head: Arc::new(std::sync::atomic::AtomicBool::new(ack_head)),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             store,
             handler,
             notify_send: Arc::new(tokio::sync::Notify::new()),
@@ -151,6 +156,13 @@ where
     /// `ready` frame before timing out and reconnecting.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the maximum inbound silence (no frames, pings, or pongs) before
+    /// treating the connection as half-open and reconnecting.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
         self
     }
 
@@ -363,9 +375,10 @@ where
             self.url.as_str().to_string()
         };
         let deadline = tokio::time::Instant::now() + self.connect_timeout;
-        let mut transport = tokio::time::timeout_at(deadline, transport::connect(&connect_url))
-            .await
-            .map_err(|_| anyhow::anyhow!("relay connection timed out"))??;
+        let mut transport =
+            tokio::time::timeout_at(deadline, transport::connect(&connect_url, self.idle_timeout))
+                .await
+                .map_err(|_| anyhow::anyhow!("relay connection timed out"))??;
 
         let mut sent = std::collections::HashSet::new();
         let mut ready = false;
@@ -907,6 +920,99 @@ mod tests {
         assert_eq!(
             connected_count.load(std::sync::atomic::Ordering::SeqCst),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_drops_silent_connection_and_reconnects() {
+        use futures_util::SinkExt;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                let ready = serde_json::to_string(&ServerFrame::Ready {
+                    endpoint: Endpoint::Two,
+                    peers: None,
+                })
+                .unwrap();
+                ws.send(Message::Text(ready.into())).await.unwrap();
+                tokio::spawn(async move {
+                    // Stay completely silent (simulating a half-open socket).
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let _ = ws.close(None).await;
+                });
+            }
+        });
+
+        let connected_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let disconnected = Arc::new(tokio::sync::Notify::new());
+        let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        struct SilentHandler {
+            count: Arc<std::sync::atomic::AtomicUsize>,
+            connected: Arc<tokio::sync::Notify>,
+            disconnected: Arc<tokio::sync::Notify>,
+            errors: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl ClientHandler for SilentHandler {
+            fn on_payload(&self, _payload: Value) {}
+            fn on_connected(&self) {
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.connected.notify_one();
+            }
+            fn on_disconnected(&self, error: Option<String>) {
+                if let Some(err) = error {
+                    self.errors.lock().unwrap().push(err);
+                }
+                self.disconnected.notify_one();
+            }
+        }
+
+        let store = Arc::new(MemoryStore::new());
+        let handler = Arc::new(SilentHandler {
+            count: connected_count.clone(),
+            connected: connected.clone(),
+            disconnected: disconnected.clone(),
+            errors: errors.clone(),
+        });
+        let client = Client::new(
+            format!("ws://{addr}/ws?id=test&endpoint=2&device_id=dev1"),
+            store,
+            handler,
+        )
+        .with_idle_timeout(Duration::from_millis(80));
+        let c = client.clone();
+        let handle = tokio::spawn(async move { c.run().await });
+
+        tokio::time::timeout(Duration::from_millis(500), connected.notified())
+            .await
+            .expect("first connect");
+        tokio::time::timeout(Duration::from_millis(500), disconnected.notified())
+            .await
+            .expect("silent connection should time out");
+        client.reconnect(false);
+        tokio::time::timeout(Duration::from_millis(500), connected.notified())
+            .await
+            .expect("second connect after idle timeout");
+
+        client.close();
+        handle.await.unwrap().unwrap();
+        server.await.unwrap();
+        assert_eq!(
+            connected_count.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        let errs = errors.lock().unwrap();
+        assert!(
+            errs.iter().any(|e| e.contains("silent")),
+            "expected silent disconnect error, got {errs:?}"
         );
     }
 }
