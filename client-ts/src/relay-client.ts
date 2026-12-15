@@ -105,6 +105,7 @@ export type RelayClientOptions = {
 const MIN_RECONNECT_DELAY = 1_000;
 const MAX_RECONNECT_DELAY = 30_000;
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const STORE_TIMEOUT_MS = 8_000;
 
 export const isRelayId = (value: string): boolean =>
   typeof value === 'string' && value.trim().length > 0 && new TextEncoder().encode(value).length <= 256;
@@ -233,6 +234,7 @@ export class RelayClient {
   #pendingError?: string;
   #connectTimeoutMs: number;
   #connectTimer?: ReturnType<typeof setTimeout>;
+  #storeTimer?: ReturnType<typeof setTimeout>;
   #reconnectDelay = MIN_RECONNECT_DELAY;
   #reconnectTimer?: ReturnType<typeof setTimeout>;
   #receiveChain = Promise.resolve();
@@ -337,10 +339,7 @@ export class RelayClient {
       if (this.#connectTimeoutMs > 0 && Number.isFinite(this.#connectTimeoutMs)) {
         this.#connectTimer = setTimeout(() => {
           if (this.#socket !== socket || this.#relayReady) return;
-          this.#detachSocket()?.close();
-          this.#relayReady = false;
-          this.#sent.clear();
-          this.#dropPeers();
+          this.#teardownSocket();
           this.#onDisconnect?.(new Error('Relay connection timed out'));
           this.#scheduleReconnect('Relay connection timed out');
         }, this.#connectTimeoutMs);
@@ -359,11 +358,7 @@ export class RelayClient {
     this.#reconnectDelay = MIN_RECONNECT_DELAY;
     clearTimeout(this.#reconnectTimer);
     if (force && this.#socket) {
-      clearTimeout(this.#connectTimer);
-      this.#detachSocket()?.close();
-      this.#relayReady = false;
-      this.#sent.clear();
-      this.#dropPeers();
+      this.#teardownSocket();
     }
     await this.connect();
   };
@@ -371,12 +366,8 @@ export class RelayClient {
   close = () => {
     this.#manualClose = true;
     this.#pendingError = undefined;
-    clearTimeout(this.#connectTimer);
     clearTimeout(this.#reconnectTimer);
-    this.#detachSocket()?.close();
-    this.#relayReady = false;
-    this.#sent.clear();
-    this.#dropPeers();
+    this.#teardownSocket();
     this.#emitState('disconnected');
     this.#onDisconnect?.(new Error('Relay connection closed'));
   };
@@ -460,11 +451,7 @@ export class RelayClient {
   #handleClose = () => {
     const pendingError = this.#pendingError;
     this.#pendingError = undefined;
-    clearTimeout(this.#connectTimer);
-    this.#detachSocket();
-    this.#relayReady = false;
-    this.#sent.clear();
-    this.#dropPeers();
+    this.#teardownSocket(false);
     this.#onDisconnect?.(new Error(pendingError ?? 'Relay connection interrupted'));
     if (this.#manualClose) {
       this.#emitState('disconnected');
@@ -509,11 +496,13 @@ export class RelayClient {
         return;
       case 'stored': {
         this.#sent.delete(frame.message_id);
+        this.#syncStoreTimer();
         await this.#withStore((store) => store.removeFromOutbox(frame.message_id));
         return;
       }
       case 'rejected': {
         this.#sent.delete(frame.message_id);
+        this.#syncStoreTimer();
         try {
           this.#onMessageRejected?.(frame.message_id, frame.reason);
         } finally {
@@ -560,6 +549,7 @@ export class RelayClient {
   #flushOutbox = async () => {
     if (!this.#relayReady || this.#socket?.readyState !== WebSocket.OPEN) return;
     const messages = await this.#withStore((store) => store.outbox());
+    if (!this.#relayReady || this.#socket?.readyState !== WebSocket.OPEN) return;
     for (const message of messages) {
       if (this.#sent.has(message.messageId)) continue;
       this.#sendFrame({
@@ -570,6 +560,37 @@ export class RelayClient {
       });
       this.#sent.add(message.messageId);
     }
+    if (this.#sent.size > 0 && !this.#storeTimer) this.#syncStoreTimer();
+  };
+
+  #syncStoreTimer = (lastBuffered = Infinity) => {
+    clearTimeout(this.#storeTimer);
+    this.#storeTimer = undefined;
+    const socket = this.#socket;
+    if (!socket || !this.#relayReady || this.#sent.size === 0) return;
+    this.#storeTimer = setTimeout(() => {
+      this.#storeTimer = undefined;
+      if (this.#socket !== socket || this.#sent.size === 0) return;
+      if (socket.bufferedAmount > 0 && socket.bufferedAmount < lastBuffered) {
+        this.#syncStoreTimer(socket.bufferedAmount);
+        return;
+      }
+      const message = 'Relay store acknowledgement timed out';
+      this.#teardownSocket();
+      this.#onDisconnect?.(new Error(message));
+      this.#scheduleReconnect(message);
+    }, STORE_TIMEOUT_MS);
+  };
+
+  #teardownSocket = (close = true) => {
+    clearTimeout(this.#connectTimer);
+    clearTimeout(this.#storeTimer);
+    this.#storeTimer = undefined;
+    const socket = this.#detachSocket();
+    if (close) socket?.close();
+    this.#relayReady = false;
+    this.#sent.clear();
+    this.#dropPeers();
   };
 
   #sendFrame = (frame: ClientFrame) => {
